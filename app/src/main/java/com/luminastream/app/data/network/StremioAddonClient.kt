@@ -167,11 +167,56 @@ class StremioAddonClient(
 
                 val combinedText = "$name $title"
                 val qualityTag = when {
-                    combinedText.contains("2160", true) || combinedText.contains("4k", true) -> "4K"
+                    combinedText.contains("2160", true) || combinedText.contains("4k", true) || combinedText.contains("uhd", true) -> "4K"
                     combinedText.contains("1080", true) -> "1080p"
                     combinedText.contains("720", true) -> "720p"
+                    combinedText.contains("480", true) || combinedText.contains("360", true) || combinedText.contains("cam", true) -> "SD"
                     else -> "HD"
                 }
+
+                val videoTags = buildList {
+                    if (combinedText.contains("remux", true)) add("REMUX")
+                    if (combinedText.contains("dolby vision", true) || Regex("\\bDV\\b").containsMatchIn(combinedText)) add("DV")
+                    if (combinedText.contains("hdr10+", true)) add("HDR10+")
+                    else if (combinedText.contains("hdr", true)) add("HDR")
+                    if (combinedText.contains("hevc", true) || combinedText.contains("x265", true) || combinedText.contains("h265", true) || combinedText.contains("h.265", true)) add("HEVC")
+                    else if (combinedText.contains("av1", true)) add("AV1")
+                    else if (combinedText.contains("x264", true) || combinedText.contains("h264", true) || combinedText.contains("h.264", true)) add("H.264")
+                }
+
+                val audioTags = buildList {
+                    if (combinedText.contains("atmos", true)) add("Atmos")
+                    if (combinedText.contains("truehd", true)) add("TrueHD")
+                    if (combinedText.contains("ddp", true) || combinedText.contains("dd+", true) || combinedText.contains("eac3", true)) add("DD+")
+                    else if (combinedText.contains("ac3", true) || combinedText.contains("dd5", true)) add("AC3")
+                    if (combinedText.contains("dts", true)) add("DTS")
+                    if (combinedText.contains("7.1", true)) add("7.1")
+                    else if (combinedText.contains("5.1", true)) add("5.1")
+                    else if (combinedText.contains("aac", true)) add("AAC")
+                }
+
+                val isCachedDebrid = transport != StreamTransport.P2P_MAGNET && (
+                    combinedText.contains("[RD+]", true) ||
+                        combinedText.contains("[AD+]", true) ||
+                        combinedText.contains("[PM+]", true) ||
+                        combinedText.contains("[TB+]", true) ||
+                        combinedText.contains("[DL+]", true) ||
+                        combinedText.contains("⚡") ||
+                        combinedText.contains("cached", true) ||
+                        combinedText.contains("debrid", true)
+                    )
+
+                val seeders = Regex("(?:👤|seed(?:er)?s?[:\\s]*|S:)\\s*(\\d+)", RegexOption.IGNORE_CASE)
+                    .find(combinedText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+                val sizeMatch = Regex("(\\d+(?:\\.\\d+)?\\s*(?:GB|MB|GiB|MiB))", RegexOption.IGNORE_CASE)
+                    .find(combinedText)?.groupValues?.getOrNull(1)
+                val hintBytes = behaviorHints?.get("videoSize")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                val fileSizeLabel = sizeMatch ?: hintBytes?.let { bytes ->
+                    val mb = bytes / (1024.0 * 1024.0)
+                    if (mb >= 1024.0) String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+                    else String.format(java.util.Locale.US, "%.0f MB", mb)
+                }.orEmpty()
 
                 StreamSource(
                     id = "${addon.id}_${index}_${directUrl ?: infoHash}",
@@ -183,7 +228,12 @@ class StremioAddonClient(
                     fileIdx = obj["fileIdx"]?.jsonPrimitive?.intOrNull,
                     headers = headers,
                     transport = transport,
-                    sizeOrMeta = name.replace("\n", " ").trim()
+                    sizeOrMeta = name.replace("\n", " ").trim(),
+                    audioTags = audioTags,
+                    videoTags = videoTags,
+                    seeders = seeders,
+                    isCachedDebrid = isCachedDebrid,
+                    fileSizeLabel = fileSizeLabel
                 )
             }
         }.getOrDefault(emptyList())

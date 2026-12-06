@@ -69,7 +69,12 @@ data class StreamSource(
     val fileIdx: Int? = null,
     val headers: Map<String, String> = emptyMap(),
     val transport: StreamTransport = StreamTransport.HTTPS_DIRECT,
-    val sizeOrMeta: String = ""
+    val sizeOrMeta: String = "",
+    val audioTags: List<String> = emptyList(),
+    val videoTags: List<String> = emptyList(),
+    val seeders: Int? = null,
+    val isCachedDebrid: Boolean = false,
+    val fileSizeLabel: String = ""
 ) {
     val magnetUri: String?
         get() = rawMagnetUri?.takeIf { it.isNotBlank() }
@@ -281,6 +286,9 @@ data class AppSettings(
     val holdSpeedMultiplier: Float = 2.0f,
     val defaultPlaybackSpeed: Float = 1.0f,
     val defaultAspectMode: PlayerAspectMode = PlayerAspectMode.FIT,
+    val preferredAudioLanguage: String = "eng",
+    val preferSoftwareAudioDecoder: Boolean = true,
+    val audioBoostPercent: Int = 0,
     val enableBrightnessVolumeSwipes: Boolean = true,
     val enableHorizontalSeekSwipe: Boolean = true,
     val controlsAutoHideSeconds: Int = 4,

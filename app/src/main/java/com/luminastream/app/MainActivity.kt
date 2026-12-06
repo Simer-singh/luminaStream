@@ -363,8 +363,9 @@ private fun LuminaAppRoot(viewModel: MainViewModel = viewModel()) {
                                 onToggleWatched = { ep -> viewModel.toggleWatched(media, ep) },
                                 onLoadStreamsForEpisode = { ep -> viewModel.loadStreamsFor(media, ep) },
                                 onPlayStream = { ep, stream ->
-                                    viewModel.startPlayback(media, ep, stream)
-                                    navController.navigate("player")
+                                    if (viewModel.startPlayback(media, ep, stream)) {
+                                        navController.navigate("player")
+                                    }
                                 },
                                 onPlayCustomMagnet = { ep, magnet ->
                                     val ok = viewModel.startDirectMagnetPlayback(

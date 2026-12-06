@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
 import android.graphics.Typeface
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.util.TypedValue
 import android.view.ViewGroup
@@ -38,10 +39,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Forward10
@@ -53,6 +56,7 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -74,7 +78,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,6 +93,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -99,6 +103,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -125,11 +130,21 @@ import com.luminastream.app.ui.ActivePlaybackSession
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private data class EmbeddedTextTrack(
     val group: Tracks.Group,
     val trackIndex: Int,
     val label: String,
+    val selected: Boolean
+)
+
+private data class EmbeddedAudioTrack(
+    val group: Tracks.Group,
+    val trackIndex: Int,
+    val label: String,
+    val detail: String,
+    val supported: Boolean,
     val selected: Boolean
 )
 
@@ -167,6 +182,7 @@ fun PlayerScreen(
 
     var showControls by remember { mutableStateOf(true) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showAudioSheet by remember { mutableStateOf(false) }
     var showTorrentFilesSheet by remember { mutableStateOf(false) }
     var isLocked by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
@@ -193,6 +209,10 @@ fun PlayerScreen(
     var containerWidthPx by remember { mutableIntStateOf(1) }
     var containerHeightPx by remember { mutableIntStateOf(1) }
     var embeddedTracks by remember { mutableStateOf<List<EmbeddedTextTrack>>(emptyList()) }
+    var embeddedAudioTracks by remember { mutableStateOf<List<EmbeddedAudioTrack>>(emptyList()) }
+    var audioBoostPercent by remember { mutableIntStateOf(settings.audioBoostPercent.coerceIn(0, 100)) }
+    var audioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
+    var isSystemMuted by remember { mutableStateOf(false) }
     var subtitlesDisabled by remember { mutableStateOf(!settings.subtitleStyle.enabledByDefault) }
 
     val localSubtitlePicker = rememberLauncherForActivityResult(
@@ -227,12 +247,29 @@ fun PlayerScreen(
             .setPrioritizeTimeOverSizeThresholds(!isLite)
             .build()
 
+        // Prefer FFmpeg software extension audio decoder so AC-3, E-AC-3, DTS, TrueHD,
+        // FLAC, Opus, and multi-channel MKV audio play cleanly instead of silently failing.
+        val extensionMode = if (settings.preferSoftwareAudioDecoder) {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+        } else {
+            DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        }
         val renderersFactory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(extensionMode)
 
         val trackSelector = DefaultTrackSelector(context).apply {
             val builder = buildUponParameters()
                 .setForceLowestBitrate(false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setExceedAudioConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
+                .setAllowAudioMixedSampleRateAdaptiveness(true)
+            if (settings.preferredAudioLanguage.isNotBlank() && settings.preferredAudioLanguage != "auto") {
+                builder.setPreferredAudioLanguage(settings.preferredAudioLanguage)
+            }
             if (settings.capAdaptiveTo720p || isLite) {
                 builder.setMaxVideoSize(1280, 720)
                 builder.setMaxVideoBitrate(3_500_000)
@@ -240,17 +277,20 @@ fun PlayerScreen(
             setParameters(builder)
         }
 
-        val upstreamFactory = OkHttpDataSource.Factory(app.streamingOkHttpClient).apply {
-            setUserAgent("LuminaStream/1.1 (Android)")
-            if (session.stream.headers.isNotEmpty()) {
-                setDefaultRequestProperties(session.stream.headers)
-            }
-        }
-
         val dataSourceFactory = if (isTorrentStream) {
-            // Localhost HTTP Range torrent server is already cached on disk by libtorrent
-            upstreamFactory
+            // Dedicated HTTP/1.1 localhost data source with generous read timeout for P2P piece waits
+            DefaultHttpDataSource.Factory()
+                .setUserAgent("LuminaStream/1.2 (Android)")
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(60_000)
+                .setAllowCrossProtocolRedirects(true)
         } else {
+            val upstreamFactory = OkHttpDataSource.Factory(app.streamingOkHttpClient).apply {
+                setUserAgent("LuminaStream/1.2 (Android)")
+                if (session.stream.headers.isNotEmpty()) {
+                    setDefaultRequestProperties(session.stream.headers)
+                }
+            }
             CacheDataSource.Factory()
                 .setCache(app.mediaCache)
                 .setUpstreamDataSourceFactory(upstreamFactory)
@@ -264,12 +304,20 @@ fun PlayerScreen(
             DefaultMediaSourceFactory(dataSourceFactory)
         }
 
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setBandwidthMeter(app.bandwidthMeter)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
             .build().apply {
+                volume = 1.0f
                 playbackParameters = PlaybackParameters(settings.defaultPlaybackSpeed)
                 if (!isTorrentStream && !session.stream.url.isNullOrBlank()) {
                     val mediaItem = MediaItem.fromUri(session.stream.url)
@@ -283,11 +331,41 @@ fun PlayerScreen(
             }
     }
 
+    // Optional hardware LoudnessEnhancer for quiet dialogue / surround downmixes
+    val loudnessEnhancer = remember(audioSessionId) {
+        if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+            runCatching { LoudnessEnhancer(audioSessionId) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(loudnessEnhancer, audioBoostPercent) {
+        runCatching {
+            val enhancer = loudnessEnhancer ?: return@LaunchedEffect
+            if (audioBoostPercent > 0) {
+                // Up to +1500 mB (+15 dB) safe gain boost
+                enhancer.setTargetGain(audioBoostPercent * 15)
+                enhancer.enabled = true
+            } else {
+                enhancer.setTargetGain(0)
+                enhancer.enabled = false
+            }
+        }
+    }
+
+    DisposableEffect(loudnessEnhancer) {
+        onDispose {
+            runCatching { loudnessEnhancer?.release() }
+        }
+    }
+
     // Load local HTTP Range torrent stream URL once metadata is fetched
     LaunchedEffect(activeMediaUrl) {
         if (isTorrentStream && activeMediaUrl.isNotBlank()) {
             val mediaItem = MediaItem.fromUri(activeMediaUrl)
             exoPlayer.setMediaItem(mediaItem)
+            exoPlayer.volume = 1.0f
             exoPlayer.prepare()
             if (session.startPositionMs > 0L) {
                 exoPlayer.seekTo(session.startPositionMs)
@@ -331,6 +409,8 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // Ensure hardware volume buttons always adjust media audio during playback
+        activity?.volumeControlStream = AudioManager.STREAM_MUSIC
         val window = activity?.window
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -343,6 +423,17 @@ fun PlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    exoPlayer.volume = 1.0f
+                    val sid = exoPlayer.audioSessionId
+                    if (sid != C.AUDIO_SESSION_ID_UNSET && sid > 0) {
+                        audioSessionId = sid
+                    }
+                }
+            }
+
+            override fun onAudioSessionIdChanged(newAudioSessionId: Int) {
+                if (newAudioSessionId != C.AUDIO_SESSION_ID_UNSET && newAudioSessionId > 0) {
+                    audioSessionId = newAudioSessionId
                 }
             }
 
@@ -351,6 +442,7 @@ fun PlayerScreen(
                 if (playing) {
                     retryCount = 0
                     reconnectingText = null
+                    exoPlayer.volume = 1.0f
                 }
             }
 
@@ -368,24 +460,72 @@ fun PlayerScreen(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                val found = mutableListOf<EmbeddedTextTrack>()
+                val foundText = mutableListOf<EmbeddedTextTrack>()
+                val foundAudio = mutableListOf<EmbeddedAudioTrack>()
+
                 for (group in tracks.groups) {
-                    if (group.type == C.TRACK_TYPE_TEXT) {
-                        for (i in 0 until group.length) {
-                            val fmt = group.getTrackFormat(i)
-                            val label = fmt.label
-                                ?: fmt.language?.let { Locale.forLanguageTag(it).displayLanguage }
-                                ?: "Subtitle Track ${found.size + 1}"
-                            found += EmbeddedTextTrack(
-                                group = group,
-                                trackIndex = i,
-                                label = label,
-                                selected = group.isTrackSelected(i)
-                            )
+                    when (group.type) {
+                        C.TRACK_TYPE_TEXT -> {
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                val label = fmt.label
+                                    ?: fmt.language?.let { Locale.forLanguageTag(it).displayLanguage }
+                                    ?: "Subtitle Track ${foundText.size + 1}"
+                                foundText += EmbeddedTextTrack(
+                                    group = group,
+                                    trackIndex = i,
+                                    label = label,
+                                    selected = group.isTrackSelected(i)
+                                )
+                            }
+                        }
+
+                        C.TRACK_TYPE_AUDIO -> {
+                            for (i in 0 until group.length) {
+                                val fmt = group.getTrackFormat(i)
+                                val langName = fmt.language?.takeIf { it.isNotBlank() && it != "und" }
+                                    ?.let { Locale.forLanguageTag(it).displayLanguage.replaceFirstChar { c -> c.uppercase() } }
+                                val label = fmt.label?.takeIf { it.isNotBlank() }
+                                    ?: langName
+                                    ?: "Audio Track ${foundAudio.size + 1}"
+                                val codecLabel = friendlyAudioCodec(fmt.sampleMimeType, fmt.codecs)
+                                val chLabel = when (fmt.channelCount) {
+                                    1 -> "Mono"
+                                    2 -> "Stereo 2.0"
+                                    6 -> "5.1 Surround"
+                                    8 -> "7.1 Surround"
+                                    else -> if (fmt.channelCount > 0) "${fmt.channelCount}ch" else ""
+                                }
+                                val detail = listOf(codecLabel, chLabel)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • ")
+                                foundAudio += EmbeddedAudioTrack(
+                                    group = group,
+                                    trackIndex = i,
+                                    label = label,
+                                    detail = detail,
+                                    supported = group.isTrackSupported(i),
+                                    selected = group.isTrackSelected(i)
+                                )
+                            }
                         }
                     }
                 }
-                embeddedTracks = found
+
+                embeddedTracks = foundText
+                embeddedAudioTracks = foundAudio
+
+                // Auto-recover if video has audio tracks but none is currently selected
+                if (foundAudio.isNotEmpty() && foundAudio.none { it.selected }) {
+                    val fallback = foundAudio.firstOrNull { it.supported } ?: foundAudio.first()
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(fallback.group.mediaTrackGroup, fallback.trackIndex)
+                        )
+                        .build()
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -397,6 +537,7 @@ fun PlayerScreen(
             if (isTorrentStream) {
                 onStopTorrent()
             }
+            activity?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             if (window != null) {
                 WindowCompat.getInsetsController(window, window.decorView)
@@ -411,6 +552,8 @@ fun PlayerScreen(
             currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
             bufferedAheadSec = ((exoPlayer.bufferedPosition - currentPositionMs) / 1000L).coerceAtLeast(0L).toInt()
+            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 1
+            isSystemMuted = curVol == 0
             tick++
             if (tick % 10 == 0 && durationMs > 0L) {
                 onSaveProgress(currentPositionMs, durationMs)
@@ -433,8 +576,10 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, isPlaying, isLocked, showSubtitleSheet, showTorrentFilesSheet) {
-        if (showControls && isPlaying && !isLocked && !showSubtitleSheet && !showTorrentFilesSheet) {
+    val anySheetOpen = showSubtitleSheet || showAudioSheet || showTorrentFilesSheet
+
+    LaunchedEffect(showControls, isPlaying, isLocked, anySheetOpen) {
+        if (showControls && isPlaying && !isLocked && !anySheetOpen) {
             delay(settings.controlsAutoHideSeconds.coerceIn(2, 10) * 1_000L)
             showControls = false
         }
@@ -451,15 +596,15 @@ fun PlayerScreen(
                 containerWidthPx = it.width.coerceAtLeast(1)
                 containerHeightPx = it.height.coerceAtLeast(1)
             }
-            .pointerInput(isLocked, skipMs, baseSpeed, settings.holdSpeedMultiplier, showSubtitleSheet, showTorrentFilesSheet) {
+            .pointerInput(isLocked, skipMs, baseSpeed, settings.holdSpeedMultiplier, anySheetOpen) {
                 detectTapGestures(
                     onTap = {
-                        if (!showSubtitleSheet && !showTorrentFilesSheet) {
+                        if (!anySheetOpen) {
                             showControls = !showControls
                         }
                     },
                     onDoubleTap = { offset ->
-                        if (isLocked || showSubtitleSheet || showTorrentFilesSheet) return@detectTapGestures
+                        if (isLocked || anySheetOpen) return@detectTapGestures
                         val isLeft = offset.x < containerWidthPx / 2f
                         val target = if (isLeft) {
                             (exoPlayer.currentPosition - skipMs).coerceAtLeast(0L)
@@ -470,7 +615,7 @@ fun PlayerScreen(
                         seekOverlayText = if (isLeft) "-${settings.doubleTapSeekSeconds}s" else "+${settings.doubleTapSeekSeconds}s"
                     },
                     onLongPress = {
-                        if (isLocked || showSubtitleSheet || showTorrentFilesSheet) return@detectTapGestures
+                        if (isLocked || anySheetOpen) return@detectTapGestures
                         isHoldBoosted = true
                         exoPlayer.playbackParameters = PlaybackParameters(settings.holdSpeedMultiplier)
                     },
@@ -486,6 +631,7 @@ fun PlayerScreen(
     ) {
         // Gesture drag overlay for Brightness, Volume, and Horizontal Seek
         var dragMode by remember { mutableStateOf(DragMode.NONE) }
+        var dragStartIsLeft by remember { mutableStateOf(true) }
         var dragStartVal by remember { mutableFloatStateOf(0f) }
         var dragSeekTargetMs by remember { mutableLongStateOf(0L) }
         var dragAccumX by remember { mutableFloatStateOf(0f) }
@@ -496,19 +642,18 @@ fun PlayerScreen(
                 .fillMaxSize()
                 .pointerInput(
                     isLocked,
-                    showSubtitleSheet,
-                    showTorrentFilesSheet,
+                    anySheetOpen,
                     settings.enableBrightnessVolumeSwipes,
                     settings.enableHorizontalSeekSwipe
                 ) {
-                    if (isLocked || showSubtitleSheet || showTorrentFilesSheet) return@pointerInput
+                    if (isLocked || anySheetOpen) return@pointerInput
                     detectDragGestures(
                         onDragStart = { startOffset ->
                             dragMode = DragMode.NONE
                             dragAccumX = 0f
                             dragAccumY = 0f
-                            val isLeftHalf = startOffset.x < containerWidthPx / 2f
-                            dragStartVal = if (isLeftHalf) {
+                            dragStartIsLeft = startOffset.x < containerWidthPx / 2f
+                            dragStartVal = if (dragStartIsLeft) {
                                 val cur = activity?.window?.attributes?.screenBrightness ?: 0.5f
                                 if (cur < 0f) 0.5f else cur
                             } else {
@@ -526,7 +671,7 @@ fun PlayerScreen(
                                 dragMode = if (abs(dragAccumX) > abs(dragAccumY) && settings.enableHorizontalSeekSwipe) {
                                     DragMode.SEEK
                                 } else if (settings.enableBrightnessVolumeSwipes) {
-                                    if (change.position.x < containerWidthPx / 2f) DragMode.BRIGHTNESS else DragMode.VOLUME
+                                    if (dragStartIsLeft) DragMode.BRIGHTNESS else DragMode.VOLUME
                                 } else {
                                     DragMode.NONE
                                 }
@@ -541,18 +686,22 @@ fun PlayerScreen(
                                         win.attributes = lp
                                     }
                                     gestureHudIsBrightness = true
-                                    gestureHudText = "Brightness ${(next * 100).toInt()}%"
+                                    gestureHudText = "Brightness ${(next * 100).roundToInt()}%"
                                 }
+
                                 DragMode.VOLUME -> {
                                     val delta = -dragAccumY / (containerHeightPx * 0.7f)
                                     val next = (dragStartVal + delta).coerceIn(0f, 1f)
                                     audioManager?.let { am ->
-                                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                                        am.setStreamVolume(AudioManager.STREAM_MUSIC, (next * maxVol).toInt(), 0)
+                                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                        val targetIdx = (next * maxVol).roundToInt().coerceIn(0, maxVol)
+                                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+                                        isSystemMuted = targetIdx == 0
                                     }
                                     gestureHudIsBrightness = false
-                                    gestureHudText = "Volume ${(next * 100).toInt()}%"
+                                    gestureHudText = "Volume ${(next * 100).roundToInt()}%"
                                 }
+
                                 DragMode.SEEK -> {
                                     val maxDur = exoPlayer.duration.coerceAtLeast(0L)
                                     if (maxDur > 0L) {
@@ -563,6 +712,7 @@ fun PlayerScreen(
                                         seekOverlayText = "$prefix${deltaMs / 1000L}s • ${formatTime(target)}"
                                     }
                                 }
+
                                 DragMode.NONE -> Unit
                             }
                         },
@@ -599,6 +749,48 @@ fun PlayerScreen(
             )
         }
 
+        // Subtle Unmute Banner when device media volume is at 0%
+        AnimatedVisibility(
+            visible = isSystemMuted && !anySheetOpen && !(isTorrentStream && activeMediaUrl.isBlank()),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 68.dp)
+        ) {
+            Surface(
+                onClick = {
+                    audioManager?.let { am ->
+                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val target = (maxVol * 0.65f).roundToInt().coerceAtLeast(1)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                        isSystemMuted = false
+                    }
+                    exoPlayer.volume = 1.0f
+                },
+                color = Color.Black.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(50)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VolumeOff,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Device volume is muted • Tap to unmute",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+
         // Torrent Connection / Metadata Buffering Overlay (before video starts)
         if (isTorrentStream && activeMediaUrl.isBlank()) {
             Box(
@@ -608,7 +800,7 @@ fun PlayerScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.padding(24.dp)
                 ) {
@@ -651,6 +843,9 @@ fun PlayerScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                            FilledTonalButton(onClick = onBack) {
+                                Text("Cancel")
+                            }
                         }
                     }
                 }
@@ -747,7 +942,7 @@ fun PlayerScreen(
 
         // Controls Overlay
         AnimatedVisibility(
-            visible = showControls && !showSubtitleSheet && !showTorrentFilesSheet,
+            visible = showControls && !anySheetOpen,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -812,6 +1007,13 @@ fun PlayerScreen(
                                 IconButton(onClick = { showTorrentFilesSheet = true }) {
                                     Icon(Icons.Rounded.VideoLibrary, contentDescription = "Torrent Files", tint = Color.White)
                                 }
+                            }
+                            IconButton(onClick = { showAudioSheet = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Audiotrack,
+                                    contentDescription = "Audio Tracks & Boost",
+                                    tint = if (audioBoostPercent > 0) MaterialTheme.colorScheme.primary else Color.White
+                                )
                             }
                             IconButton(onClick = {
                                 showSubtitleSheet = true
@@ -1008,6 +1210,40 @@ fun PlayerScreen(
             }
         }
 
+        // In-Player Audio Tracks & Sound Boost Panel
+        AnimatedVisibility(
+            visible = showAudioSheet,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.CenterEnd)
+        ) {
+            AudioControlPanel(
+                audioTracks = embeddedAudioTracks,
+                audioBoostPercent = audioBoostPercent,
+                isSystemMuted = isSystemMuted,
+                onClose = { showAudioSheet = false },
+                onSelectAudioTrack = { track ->
+                    exoPlayer.volume = 1.0f
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(
+                            TrackSelectionOverride(track.group.mediaTrackGroup, track.trackIndex)
+                        )
+                        .build()
+                },
+                onBoostChange = { pct -> audioBoostPercent = pct },
+                onUnmuteDevice = {
+                    audioManager?.let { am ->
+                        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, (maxVol * 0.7f).roundToInt().coerceAtLeast(1), 0)
+                        isSystemMuted = false
+                    }
+                    exoPlayer.volume = 1.0f
+                }
+            )
+        }
+
         // In-Player Subtitle Options, Download, Audio Sync & Customization Panel
         AnimatedVisibility(
             visible = showSubtitleSheet,
@@ -1049,6 +1285,148 @@ fun PlayerScreen(
                 onUpdateStyle = onUpdateSubtitleStyle
             )
         }
+    }
+}
+
+@Composable
+private fun AudioControlPanel(
+    audioTracks: List<EmbeddedAudioTrack>,
+    audioBoostPercent: Int,
+    isSystemMuted: Boolean,
+    onClose: () -> Unit,
+    onSelectAudioTrack: (EmbeddedAudioTrack) -> Unit,
+    onBoostChange: (Int) -> Unit,
+    onUnmuteDevice: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(360.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Audio & Sound", style = MaterialTheme.typography.titleMedium)
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close")
+                }
+            }
+
+            if (isSystemMuted) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Media volume is 0%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Button(onClick = onUnmuteDevice) {
+                            Text("Unmute")
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "Volume Boost (+${audioBoostPercent}%)",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Slider(
+                value = audioBoostPercent.toFloat(),
+                onValueChange = { onBoostChange(it.roundToInt()) },
+                valueRange = 0f..100f
+            )
+
+            HorizontalDivider()
+
+            Text("Audio Tracks (${audioTracks.size})", style = MaterialTheme.typography.labelLarge)
+
+            if (audioTracks.isEmpty()) {
+                Text(
+                    text = "No embedded audio tracks detected yet. Wait for stream buffering or try another source.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(audioTracks) { track ->
+                        Card(
+                            onClick = { onSelectAudioTrack(track) },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (track.selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(12.dp)
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(track.label, style = MaterialTheme.typography.bodyMedium)
+                                    val meta = buildString {
+                                        if (track.detail.isNotBlank()) append(track.detail)
+                                        if (!track.supported) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("Fallback Decoder")
+                                        }
+                                    }
+                                    if (meta.isNotBlank()) {
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                if (track.selected) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun friendlyAudioCodec(mime: String?, codecs: String?): String {
+    val raw = (mime ?: codecs).orEmpty().lowercase(Locale.US)
+    return when {
+        raw.contains("eac3") || raw.contains("ec-3") -> "Dolby Digital+"
+        raw.contains("ac3") || raw.contains("ac-3") -> "Dolby AC-3"
+        raw.contains("truehd") || raw.contains("mlp") -> "TrueHD"
+        raw.contains("dts") -> "DTS"
+        raw.contains("opus") -> "Opus"
+        raw.contains("flac") -> "FLAC"
+        raw.contains("vorbis") -> "Vorbis"
+        raw.contains("mp4a") || raw.contains("aac") -> "AAC"
+        raw.contains("mpeg") || raw.contains("mp3") -> "MP3"
+        else -> mime?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
     }
 }
 
@@ -1115,7 +1493,7 @@ private fun SubtitleControlPanel(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Subtitles & Audio Sync", style = MaterialTheme.typography.titleMedium)
+                Text("Subtitles & Sync", style = MaterialTheme.typography.titleMedium)
                 IconButton(onClick = onClose) {
                     Icon(Icons.Rounded.Close, contentDescription = "Close")
                 }

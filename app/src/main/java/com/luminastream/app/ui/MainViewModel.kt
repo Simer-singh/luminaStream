@@ -284,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startPlayback(media: MediaItem, episode: EpisodeItem?, stream: StreamSource) {
+    fun startPlayback(media: MediaItem, episode: EpisodeItem?, stream: StreamSource): Boolean {
         val history = profileState.value.watchHistory.firstOrNull {
             it.mediaId == media.id && it.episodeId == episode?.id
         }
@@ -300,15 +300,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val magnet = stream.magnetUri
             if (magnet.isNullOrBlank()) {
                 _statusMessage.value = "Invalid torrent/magnet source"
-                return
+                return false
             }
             val torrentSettings = profileState.value.settings.torrentSettings
-            torrentEngine.startMagnetStream(
-                magnetOrHash = magnet,
-                title = stream.title.ifBlank { media.title },
-                preferredFileIdx = stream.fileIdx,
-                settings = torrentSettings
-            )
+            val started = runCatching {
+                torrentEngine.startMagnetStream(
+                    magnetOrHash = magnet,
+                    title = stream.title.ifBlank { media.title },
+                    preferredFileIdx = stream.fileIdx,
+                    settings = torrentSettings
+                )
+            }
+            if (started.isFailure) {
+                _statusMessage.value = "Could not start torrent engine: ${started.exceptionOrNull()?.localizedMessage ?: "Unknown error"}"
+                return false
+            }
         } else {
             torrentEngine.stopCurrentStream(clearFiles = profileState.value.settings.torrentSettings.autoCleanCacheOnExit)
         }
@@ -319,6 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stream = stream,
             startPositionMs = resumePos
         )
+        return true
     }
 
     fun startDirectMagnetPlayback(
